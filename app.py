@@ -12,21 +12,32 @@ st.title("💼 個人資產管理系統")
 SPREADSHEET_URL = "https://docs.google.com/spreadsheets/d/1ORGgzpiVq9tAQHNf5tEaIIza2d9MdZOU91dreAHwR18/edit?usp=drivesdk"
 
 # ==========================================
-# 1. 連結 Google Sheets
+# 1. 連結 Google Sheets 與自動初始化
 # ==========================================
+# 預設的基本欄位結構
+DEFAULT_COLUMNS = ["日期", "現金_新台幣", "負債_信用卡"]
+
 try:
     conn = st.connection("gsheets", type=GSheetsConnection)
-    # 讀取現有資料 (加入 spreadsheet 參數)
+    # 讀取現有資料
     df = conn.read(spreadsheet=SPREADSHEET_URL)
+    
+    # 防呆：如果讀出來的資料是空的，或是格式不對，就自動初始化它
+    if df is None or df.empty or len(df.columns) == 0:
+        df = pd.DataFrame(columns=DEFAULT_COLUMNS)
 except Exception as e:
-    st.error(f"❌ 無法連結到 Google Sheets，請檢查憑證或網址是否正確。")
-    st.info("💡 請確認您的 `app.py` 內是否已填入正確的 SPREADSHEET_URL，且專案的 .streamlit/secrets.toml 設定正確。")
-    st.exception(e)
-    st.stop()
+    # 擷取常見的 EmptyDataError 或空資料狀況，直接在網頁上建立初始結構，不中斷執行
+    if "EmptyDataError" in str(e) or "No data" in str(e):
+        df = pd.DataFrame(columns=DEFAULT_COLUMNS)
+    else:
+        st.error(f"❌ 無法連結到 Google Sheets，請檢查憑證或網址是否正確。")
+        st.info("💡 請確認您的 `app.py` 內是否已填入正確的 SPREADSHEET_URL，且專案的 .streamlit/secrets.toml 設定正確。")
+        st.exception(e)
+        st.stop()
 
-# 確保必要的欄位存在，初始化資料結構
-if df.empty or len(df.columns) == 0:
-    df = pd.DataFrame(columns=["日期", "投資項目_台積電", "現金_新台幣", "負債_信用卡"])
+# 確保至少有「日期」欄位
+if "日期" not in df.columns:
+    df.insert(0, "日期", None)
 
 # ==========================================
 # 2. 功能：新增投資項目 (側邊欄)
@@ -51,7 +62,6 @@ with st.sidebar.form("add_item_form"):
                 try:
                     conn.update(spreadsheet=SPREADSHEET_URL, data=df)
                     st.sidebar.success(f"🎉 成功新增項目：{new_item_name}")
-                    st.sidebar.caption("系統正在重新載入網頁...")
                     st.rerun()  # 重新整理網頁以載入新欄位
                 except Exception as e:
                     st.sidebar.error(f"同步到 Google Sheets 失敗: {e}")
@@ -61,7 +71,7 @@ with st.sidebar.form("add_item_form"):
 # ==========================================
 # 3. 欄位分類與解析
 # ==========================================
-# 分類找出目前表格內有的欄位（過濾掉空白或非預期欄位）
+# 分類找出目前表格內有的欄位（過濾掉非預期欄位）
 crypto_stock_cols = [col for col in df.columns if str(col).startswith("投資項目_")]
 cash_cols = [col for col in df.columns if str(col).startswith("現金_")]
 debt_cols = [col for col in df.columns if str(col).startswith("負債_")]
@@ -116,11 +126,10 @@ with col2:
         qty = st.number_input(f"{item_name} (持股數量)", min_value=0.0, value=float(last_row.get(col, 0)), step=1.0)
         stock_quantities[col] = qty
         
-        # 嘗試用 yfinance 抓取即時股價 (假設項目名稱輸入的是股票代號如 2330.TW 或 AAPL)
+        # 嘗試用 yfinance 抓取即時股價 (例如：2330.TW 或 AAPL)
         try:
             if qty > 0:
                 ticker = yf.Ticker(item_name)
-                # 取得最新收盤價
                 price = ticker.history(period="1d")["Close"].iloc[-1]
                 stock_values[item_name] = qty * price
                 st.caption(f"💡 目前估算股價: {price:.2f} | 當前市值: {qty * price:,.2f}")
@@ -130,12 +139,11 @@ with col2:
             # 如果抓不到股價（例如名稱不是標準代號），則將數量直接當作總價值
             stock_values[item_name] = qty
             if qty > 0:
-                st.caption("⚠️ 無法獲取即時股價，將直接以數量作為金額計算")
+                st.caption("⚠️ 無法獲取即時股價，將直接以數量（或自訂總價）作為金額計算")
 
 # ==========================================
 # 5. 計算總資產與淨資產
 # ==========================================
-# 從可編輯表格中篩選出新的現金與負債總額
 if not edited_df.empty:
     total_cash = edited_df[edited_df["類別"] == "現金資產"]["金額"].sum()
     total_debt = edited_df[edited_df["類別"] == "負債項目"]["金額"].sum()
@@ -160,24 +168,4 @@ m_col4.metric("💎 今日淨資產", f"${net_worth:,.2f}")
 st.divider()
 if st.button("🚀 紀錄今日淨資產點並同步到雲端", type="primary", use_container_width=True):
     # 建立新的一行數據
-    new_record = {"日期": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")}
-    
-    # 寫入編輯後的現金資料
-    if not edited_df.empty:
-        for _, row in edited_df.iterrows():
-            prefix = "現金_" if row["類別"] == "現金資產" else "負債_"
-            new_record[f"{prefix}{row['項目']}"] = row["金額"]
-        
-    # 寫入投資項目的數量
-    for col, qty in stock_quantities.items():
-        new_record[col] = qty
-        
-    # 將新紀錄轉為 DataFrame 並與舊資料合併
-    new_row_df = pd.DataFrame([new_record])
-    df = pd.concat([df, new_row_df], ignore_index=True)
-    
-    try:
-        conn.update(spreadsheet=SPREADSHEET_URL, data=df)
-        st.success("🎉 成功將今日資產數據同步寫入 Google Sheet 試算表！")
-    except Exception as e:
-        st.error(f"❌ 寫入 Google Sheets 失敗: {e}")
+    new
