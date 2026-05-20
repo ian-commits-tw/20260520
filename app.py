@@ -1,191 +1,163 @@
 import streamlit as st
-import yfinance as tf
 import pandas as pd
-import sqlite3
-from datetime import datetime
+import yfinance as yf
+from streamlit_gsheets import GSheetsConnection
 
-# 設定網頁
-st.set_page_config(page_title="極簡資產管理與趨勢系統", layout="wide")
-st.title("💼 極簡資產管理與趨勢系統")
-st.markdown("---")
+st.set_page_config(page_title="資產管理系統", layout="wide")
+st.title("💼 個人資產管理系統")
 
-# ==================== 1. 資料庫與 Session 初始化 ====================
-DB_NAME = "assets_history.db"
+# ==========================================
+# 1. 連結 Google Sheets
+# ==========================================
+try:
+    conn = st.connection("gsheets", type=GSheetsConnection)
+    # 讀取現有資料
+    df = conn.read()
+except Exception as e:
+    st.error(f"無法連結到 Google Sheets，請檢查憑證。錯誤訊息: {e}")
+    st.stop()
 
-def init_db():
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS daily_net_worth (
-            date TEXT PRIMARY KEY,
-            net_worth REAL
-        )
-    ''')
-    conn.commit()
-    conn.close()
+# 確保必要的欄位存在，初始化資料結構
+if df.empty:
+    df = pd.DataFrame(columns=["日期", "投資項目_台積電", "現金_新台幣", "負債_信用卡"])
 
-def save_daily_net_worth(net_worth):
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    today_str = datetime.today().strftime('%Y-%m-%d')
-    cursor.execute('''
-        INSERT OR REPLACE INTO daily_net_worth (date, net_worth)
-        VALUES (?, ?)
-    ''', (today_str, net_worth))
-    conn.commit()
-    conn.close()
+# ==========================================
+# 2. 功能：新增投資項目 (側邊欄)
+# ==========================================
+st.sidebar.header("➕ 新增資產/負債項目")
+with st.sidebar.form("add_item_form"):
+    new_item_name = st.text_input("項目名稱 (例如: 鴻海, 美金, 房貸)").strip()
+    item_type = st.selectbox("項目類別", ["投資項目 (股票/ETF)", "現金資產", "負債項目"])
+    submit_new_item = st.form_submit_button("新增項目")
 
-def load_history_data():
-    conn = sqlite3.connect(DB_NAME)
-    df = pd.read_sql_query("SELECT * FROM daily_net_worth ORDER BY date ASC", conn)
-    conn.close()
-    if not df.empty:
-        df['date'] = pd.to_datetime(df['date'])
-    return df
-
-init_db()
-
-# 初始化資產數據
-if 'cash' not in st.session_state:
-    st.session_state.cash = 100000.0
-if 'debts' not in st.session_state:
-    st.session_state.debts = 50000.0
-if 'stocks' not in st.session_state:
-    st.session_state.stocks = [
-        {"ticker": "2330.TW", "type": "台股", "shares": 1000, "cost": 600.0},
-        {"ticker": "AAPL", "type": "美股", "shares": 10, "cost": 170.0}
-    ]
-
-# ==================== 2. 串接即時數據函數 ====================
-
-# 獲取股票價格
-@st.cache_data(ttl=3600)
-def get_stock_price(ticker):
-    try:
-        stock = tf.Ticker(ticker)
-        price = stock.history(period="1d")['Close'].iloc[-1]
-        return round(price, 2)
-    except:
-        return None
-
-# 新增：獲取即時美金兌台幣匯率
-@st.cache_data(ttl=3600)
-def get_usd_twd_rate():
-    try:
-        # yfinance 上的美金/台幣外匯代碼
-        forex = tf.Ticker("USDTWD=X")
-        rate = forex.history(period="1d")['Close'].iloc[-1]
-        return round(rate, 4)
-    except:
-        return 32.0  # 萬一 yfinance 異常時的備用匯率
-
-# 取得最新即時匯率
-usd_to_twd = get_usd_twd_rate()
-
-# ==================== 3. 側邊欄：資料輸入 ====================
-st.sidebar.header("⚙️ 資產配置輸入")
-st.session_state.cash = st.sidebar.number_input("現金總額 (TWD)", min_value=0.0, value=st.session_state.cash, step=1000.0)
-st.session_state.debts = st.sidebar.number_input("負債總額 (TWD)", min_value=0.0, value=st.session_state.debts, step=1000.0)
-
-st.sidebar.markdown("---")
-st.sidebar.subheader("📈 新增/更新股票")
-stock_type = st.sidebar.selectbox("市場種類", ["台股", "美股"])
-ticker_input = st.sidebar.text_input("股票代碼 (e.g. 2330.TW / TSLA)").upper().strip()
-shares_input = st.sidebar.number_input("持有股數", min_value=0.0, step=1.0)
-cost_input = st.sidebar.number_input("平均買入成本", min_value=0.0, step=0.1)
-
-if st.sidebar.button("確認提交標的"):
-    if ticker_input:
-        existing = next((item for item in st.session_state.stocks if item['ticker'] == ticker_input), None)
-        if existing:
-            existing['shares'] = shares_input
-            existing['cost'] = cost_input
+    if submit_new_item:
+        if new_item_name:
+            # 根據類別加上前綴，方便後續分類
+            prefix = "投資項目_" if item_type == "投資項目 (股票/ETF)" else "現金_" if item_type == "現金資產" else "負債_"
+            full_column_name = f"{prefix}{new_item_name}"
+            
+            if full_column_name in df.columns:
+                st.sidebar.warning(f"⚠️ 項目「{new_item_name}」已經存在囉！")
+            else:
+                # 幫資料表加上新的一欄，初始值給 0
+                df[full_column_name] = 0
+                try:
+                    conn.update(data=df)
+                    st.sidebar.success(f"🎉 成功新增項目：{new_item_name}")
+                    st.rerun()  # 重新整理網頁以載入新欄位
+                except Exception as e:
+                    st.sidebar.error(f"同步到 Google Sheets 失敗: {e}")
         else:
-            st.session_state.stocks.append({"ticker": ticker_input, "type": stock_type, "shares": shares_input, "cost": cost_input})
-        st.rerun()
+            st.sidebar.error("❌ 請輸入項目名稱")
 
-# ==================== 4. 核心數據計算 ====================
-total_investment_twd = 0.0
-stock_data_list = []
+# ==========================================
+# 3. 欄位分類與解析
+# ==========================================
+# 分類找出目前表格內有的欄位
+crypto_stock_cols = [col for col in df.columns if col.startswith("投資項目_")]
+cash_cols = [col for col in df.columns if col.startswith("現金_")]
+debt_cols = [col for col in df.columns if col.startswith("負債_")]
 
-for stock in st.session_state.stocks:
-    current_price = get_stock_price(stock['ticker']) or stock['cost']
-    total_cost = stock['shares'] * stock['cost']
-    total_value = stock['shares'] * current_price
+# 取得最新的一筆紀錄作為預設值，如果沒資料就給 0
+last_row = df.iloc[-1] if len(df) > 0 else pd.Series(0, index=df.columns)
+
+# ==========================================
+# 4. 主頁面：編輯資產與負債
+# ==========================================
+st.subheader("📝 編輯今日資產與負債數值")
+col1, col2 = st.columns(2)
+
+# --- 左側：現金與負債 (可直接在表格內點擊修改金額) ---
+with col1:
+    st.markdown("### 💵 現金與負債明細 (可直接修改金額)")
     
-    # 這裡直接套用最新的即時美金匯率
-    total_value_twd = total_value * usd_to_twd if stock['type'] == "美股" else total_value
+    # 建立一個暫時的 DataFrame 供使用者編輯
+    editable_data = []
+    for col in cash_cols:
+        editable_data.append({"項目": col.replace("現金_", ""), "類別": "現金資產", "金額": float(last_row.get(col, 0))})
+    for col in debt_cols:
+        editable_data.append({"項目": col.replace("負債_", ""), "類別": "負債項目", "金額": float(last_row.get(col, 0))})
     
-    total_investment_twd += total_value_twd
-    roi = ((total_value - total_cost) / total_cost * 100) if total_cost > 0 else 0.0
-    currency = "USD" if stock['type'] == "美股" else "TWD"
+    edit_df = pd.DataFrame(editable_data)
     
-    stock_data_list.append({
-        "市場": stock['type'], "代碼": stock['ticker'], "持有股數": stock['shares'],
-        "成本價": f"{stock['cost']} {currency}", "現價": f"{current_price} {currency}",
-        "目前市值 (TWD)": round(total_value_twd, 0), "報酬率": f"{roi:.2f}%"
-    })
+    # 使用 st.data_editor 讓使用者能直接在網頁上改數字
+    edited_df = st.data_editor(
+        edit_df, 
+        column_config={"金額": st.column_config.NumberColumn("金額 (元)", format="$%d")},
+        disabled=["項目", "類別"],
+        key="asset_editor",
+        use_container_width=True
+    )
 
-total_assets = st.session_state.cash + total_investment_twd
-net_worth = total_assets - st.session_state.debts
-
-# 自動將每日最新淨資產存入 SQLite 資料庫
-save_daily_net_worth(net_worth)
-
-# ==================== 5. 主畫面渲染 ====================
-# 頂部小工具提示最新匯率
-st.caption(f"📢 目前即時美金匯率 (yfinance): **1 USD = {usd_to_twd} TWD**")
-
-# 三大指標
-col1, col2, col3 = st.columns(3)
-col1.metric(label="總資產 (TWD)", value=f"${total_assets:,.0f}")
-col2.metric(label="總負債 (TWD)", value=f"${st.session_state.debts:,.0f}")
-col3.metric(label="淨資產 (TWD)", value=f"${net_worth:,.0f}")
-
-st.markdown("---")
-
-# 📉 線性追蹤區塊 (日、月、年切換)
-st.subheader("📉 淨資產線性追蹤趨勢")
-history_df = load_history_data()
-
-if not history_df.empty:
-    time_unit = st.radio("選擇追蹤單位：", ["日 (Daily)", "月 (Monthly)", "年 (Yearly)"], horizontal=True)
-    chart_df = history_df.copy()
+# --- 右側：投資項目 (輸入庫存數量，系統自動查股價) ---
+with col2:
+    st.markdown("### 📈 投資項目明細 (請輸入庫存持股數)")
+    stock_quantities = {}
+    stock_values = {}
     
-    if "月" in time_unit:
-        chart_df = chart_df.resample('M', on='date').last().reset_index()
-        chart_df['顯示時間'] = chart_df['date'].dt.strftime('%Y-%m')
-    elif "年" in time_unit:
-        chart_df = chart_df.resample('A', on='date').last().reset_index()
-        chart_df['顯示時間'] = chart_df['date'].dt.strftime('%Y')
-    else:
-        chart_df['顯示時間'] = chart_df['date'].dt.strftime('%Y-%m-%d')
+    for col in crypto_stock_cols:
+        item_name = col.replace("投資項目_", "")
+        # 讓使用者輸入持股數量
+        qty = st.number_input(f"{item_name} (持股數量)", min_value=0.0, value=float(last_row.get(col, 0)), step=1.0)
+        stock_quantities[col] = qty
+        
+        # 嘗試用 yfinance 抓取即時股價 (假設項目名稱輸入的是股票代號如 2330.TW 或 AAPL)
+        try:
+            if qty > 0:
+                ticker = yf.Ticker(item_name)
+                # 取得最新收盤價
+                price = ticker.history(period="1d")["Close"].iloc[-1]
+                stock_values[item_name] = qty * price
+                st.caption(f"💡 目前估算股價: {price:.2f} | 當前市值: {qty * price:,.2f}")
+            else:
+                stock_values[item_name] = 0.0
+        except:
+            # 如果抓不到股價（例如名稱不是標準代號），則將數量直接當作總價值
+            stock_values[item_name] = qty
+            if qty > 0:
+                st.caption("⚠️ 無法獲取即時股價，將直接以數量作為金額計算")
+
+# ==========================================
+# 5. 計算總資產與淨資產
+# ==========================================
+# 從可編輯表格中篩選出新的現金與負債總額
+total_cash = edited_df[edited_df["類別"] == "現金資產"]["金額"].sum()
+total_debt = edited_df[edited_df["類別"] == "負債項目"]["金額"].sum()
+total_investment = sum(stock_values.values())
+
+net_worth = (total_cash + total_investment) - total_debt
+
+st.hr()
+st.subheader("📊 今日資產看板")
+m_col1, m_col2, m_col3, m_col4 = st.columns(4)
+m_col1.metric("💵 總現金資產", f"${total_cash:,.2f}")
+m_col2.metric("📈 總投資市值", f"${total_investment:,.2f}")
+m_col3.metric("🚨 總負債內容", f"${total_debt:,.2f}", delta_color="inverse")
+m_col4.metric("💎 今日淨資產", f"${net_worth:,.2f}")
+
+# ==========================================
+# 6. 儲存紀錄到 Google Sheets
+# ==========================================
+st.br()
+if st.button("🚀 紀錄今日淨資產點並同步到雲端", type="primary", use_container_width=True):
+    # 建立新的一行數據
+    new_record = {"日期": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")}
     
-    # 繪製極簡折線圖
-    st.line_chart(data=chart_df, x='顯示時間', y='net_worth', use_container_width=True)
-else:
-    st.info("正在建立初始歷史數據，持續使用幾天後將會呈現完整的線性趨勢圖。")
-
-st.markdown("---")
-
-# 下方明細欄位
-main_col1, main_col2 = st.columns([1, 2])
-with main_col1:
-    st.subheader("💵 現金與負債")
-    st.table(pd.DataFrame({
-        "項目": ["現金資產", "總負債"],
-        "金額 (TWD)": [st.session_state.cash, st.session_state.debts]
-    }))
-
-with main_col2:
-    st.subheader("📈 股票投資追蹤")
-    if stock_data_list:
-        st.dataframe(pd.DataFrame(stock_data_list), use_container_width=True)
-    else:
-        st.info("暫無股票標的。")
-
-# 清除與重置
-if st.sidebar.button("🧹 清空所有股票資料"):
-    st.session_state.stocks = []
-    st.rerun()
-  
+    # 寫入編輯後的現金資料
+    for _, row in edited_df.iterrows():
+        prefix = "現金_" if row["類別"] == "現金資產" else "負債_"
+        new_record[f"{prefix}{row['項目']}"] = row["金額"]
+        
+    # 寫入投資項目的數量
+    for col, qty in stock_quantities.items():
+        new_record[col] = qty
+        
+    # 將新紀錄轉為 DataFrame 並與舊資料合併
+    new_row_df = pd.DataFrame([new_record])
+    df = pd.concat([df, new_row_df], ignore_index=True)
+    
+    try:
+        conn.update(data=df)
+        st.success("🎉 成功將今日資產數據同步寫入 Google Sheet 試算表！")
+    except Exception as e:
+        st.error(f"❌ 寫入 Google Sheets 失敗: {e}")
